@@ -36,7 +36,7 @@ class SeriesKeys(StrEnum):
 
 
 def get_database_path():
-    return Path("data/WT_25deg_111102.sqlite")
+    return Path("data/WT_25deg_120531.sqlite")
 
 
 def get_frame_count(database_path: Path):

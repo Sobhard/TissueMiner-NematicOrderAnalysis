@@ -8,6 +8,7 @@ import pandas as pd
 import numpy as np
 import pickle
 from pathlib import Path
+from scipy import stats
 import time
 
 # Agregate frame data into a .pkl file for easy analytics
@@ -78,6 +79,35 @@ timestamps: pd.Series = db.get_timestamps(db.get_database_path())["timestamps"][
     "time_sec"
 ][1:]
 
+
+GAMMA_IQR_MULTIPLIER = (
+    15  # drop values more than this many IQRs above Q3 before fitting
+)
+
+
+def clean_for_gamma(values, iqr_multiplier=GAMMA_IQR_MULTIPLIER):
+    """Keep finite, positive values and drop extreme upper outliers."""
+    values = np.asarray(values, dtype=float)
+    values = values[np.isfinite(values) & (values > 0)]
+    if len(values) < 2:
+        return values
+    q1, q3 = np.percentile(values, [25, 75])
+    upper = q3 + iqr_multiplier * (q3 - q1)
+    return values[values <= upper]
+
+
+def fit_gamma(values):
+    """Fit a 2-parameter gamma (location fixed at 0). Returns (k, beta)."""
+    values = clean_for_gamma(values)
+    if len(values) < 3 or np.allclose(values, values[0]):
+        return np.nan, np.nan
+    try:
+        k, _, scale = stats.gamma.fit(values, floc=0)
+        return k, 1.0 / scale
+    except Exception:
+        return np.nan, np.nan
+
+
 # CREATING THE ORDER VS TIME PLOTS
 average_nematic_orders = []
 
@@ -135,24 +165,6 @@ for frame_data in index.values():
     # Remove NaN values
     omegas = omegas[~np.isnan(omegas)]
 
-    # if len(omegas) == 0:
-    #     average_omegas.append(average_omegas[-1] if average_omegas else np.nan)
-    #     continue
-
-    # q1 = np.percentile(omegas, 25)
-    # q3 = np.percentile(omegas, 75)
-    # iqr = q3 - q1
-
-    # lower = q1 - 1.5 * iqr
-    # upper = q3 + 1.5 * iqr
-
-    # eliminated_vals = omegas[(omegas < lower) | (omegas > upper)]
-
-    # omegas = omegas[(omegas >= lower) & (omegas <= upper)]
-
-    # if len(eliminated_vals) > 0:
-    #     print(f"Eliminated omega values: {eliminated_vals}")
-
     mean_omega = np.mean(omegas)
     if average_omegas:
         if abs(average_omegas[-1] - mean_omega) > 0.1:
@@ -161,7 +173,23 @@ for frame_data in index.values():
 
     average_omegas.append(mean_omega)
 
-fig, ((ax1, ax2), (ax3, ax4)) = plt.subplots(2, 2, figsize=(12, 8), sharex=True)
+aspect_ratio_k, aspect_ratio_beta = [], []
+area_k, area_beta = [], []
+
+for frame_data in index.values():
+    cells = frame_data[Tables.CELLS]
+
+    k, beta = fit_gamma(cells[SeriesKeys.ASPECT_RATIO] - 1)
+    aspect_ratio_k.append(k)
+    aspect_ratio_beta.append(beta)
+
+    k, beta = fit_gamma(cells[SeriesKeys.AREA])
+    area_k.append(k)
+    area_beta.append(beta)
+
+
+fig, axes = plt.subplots(4, 2, figsize=(12, 16), sharex=True)
+(ax1, ax2), (ax3, ax4), (ax5, ax6), (ax7, ax8) = axes
 
 frame_counts = range(len(index.values()))
 
@@ -180,16 +208,40 @@ ax2.grid(True)
 # --- Hexatic Order ---
 ax3.plot(timestamps, average_hexatic_orders)
 ax3.set_title("Average Hexatic Order vs. Time")
-ax3.set_xlabel("Time (s)")
 ax3.set_ylabel("Hexatic Order")
 ax3.grid(True)
 
 # ---  OMEGAS ---
 ax4.plot(timestamps, average_omegas)
 ax4.set_title("Average Omega vs. Time")
-ax4.set_xlabel("Time (s)")
 ax4.set_ylabel("Weighted Nematic Order")
 ax4.grid(True)
+
+# --- Aspect Ratio Gamma k ---
+ax5.plot(timestamps, aspect_ratio_k)
+ax5.set_title("Aspect Ratio Gamma Shape (k) vs. Time")
+ax5.set_ylabel("k")
+ax5.grid(True)
+
+# --- Aspect Ratio Gamma beta ---
+ax6.plot(timestamps, aspect_ratio_beta)
+ax6.set_title("Aspect Ratio Gamma Rate (β) vs. Time")
+ax6.set_ylabel("β")
+ax6.grid(True)
+
+# --- Area Gamma k ---
+ax7.plot(timestamps, area_k)
+ax7.set_title("Area Gamma Shape (k) vs. Time")
+ax7.set_xlabel("Time (s)")
+ax7.set_ylabel("k")
+ax7.grid(True)
+
+# --- Area Gamma beta ---
+ax8.plot(timestamps, area_beta)
+ax8.set_title("Area Gamma Rate (β) vs. Time")
+ax8.set_xlabel("Time (s)")
+ax8.set_ylabel("β")
+ax8.grid(True)
 
 
 plt.tight_layout()
