@@ -241,7 +241,12 @@ def aggregate(
     Lags where fewer than `min_start_fraction` of the chosen start frames
     have a partner frame are set to NaN.
 
-    Returns columns: lag_sec, covariance, correlation, n_pairs.
+    Error bars (shaded bands in the plots) are 1/sqrt(n), with two choices of n:
+        err_per_start : n = average cells per start frame at that lag
+        err_summed    : n = cells summed over all start frames (n_pairs)
+
+    Returns columns: lag_sec, covariance, correlation, n_pairs,
+    mean_n_per_start, err_per_start, err_summed.
     """
     if rows is None:
         rows = np.arange(len(matrix.start_times))
@@ -258,12 +263,24 @@ def aggregate(
     start_fraction = (n > 0).mean(axis=0)
     mean_cov[start_fraction < min_start_fraction] = np.nan
 
+    # Average cells per start frame, over start frames that have a partner
+    n_starts = (n > 0).sum(axis=0)
+    mean_n = np.full(len(pairs), np.nan)
+    np.divide(pairs, n_starts, out=mean_n, where=n_starts > 0)
+
+    with np.errstate(divide="ignore", invalid="ignore"):
+        err_per_start = np.where(np.isfinite(mean_cov), 1 / np.sqrt(mean_n), np.nan)
+        err_summed = np.where(np.isfinite(mean_cov), 1 / np.sqrt(pairs), np.nan)
+
     return pd.DataFrame(
         {
             "lag_sec": matrix.lags_sec,
             "covariance": mean_cov,
             "correlation": mean_cov / mean_cov[0],
             "n_pairs": pairs,
+            "mean_n_per_start": mean_n,
+            "err_per_start": err_per_start,
+            "err_summed": err_summed,
         }
     )
 
@@ -348,6 +365,35 @@ def style_correlation_axis(ax):
     ax.grid(True)
 
 
+def plot_with_error(ax, df: pd.DataFrame, err_column: str, **line_kwargs):
+    """Plot the correlation curve with a shaded band of +/- df[err_column].
+
+    The band uses the line's color. On a log y-axis the lower edge is clipped
+    to stay positive, and the y-limits are kept to what the line alone needs.
+    """
+    lag_hours = df["lag_sec"] / 3600
+    corr = df["correlation"].to_numpy()
+    err = df[err_column].to_numpy()
+
+    (line,) = ax.plot(lag_hours, corr, **line_kwargs)
+
+    lower = corr - err
+    upper = corr + err
+    log_y = ax.get_yscale() == "log"
+    if log_y:
+        ylim = ax.get_ylim()
+        lower = np.where(lower > 0, lower, ylim[0])
+
+    ax.fill_between(
+        lag_hours, lower, upper, color=line.get_color(), alpha=0.25, linewidth=0
+    )
+
+    if log_y:
+        ax.set_ylim(ylim)
+
+    return line
+
+
 def plot_correlation(df: pd.DataFrame, tau_sec: float, name: str, save_path: Path):
     """Figure 1: aggregate curve over all start frames, with pair counts."""
     lag_hours = df["lag_sec"] / 3600
@@ -356,7 +402,7 @@ def plot_correlation(df: pd.DataFrame, tau_sec: float, name: str, save_path: Pat
         2, 1, figsize=(8, 7), sharex=True, gridspec_kw={"height_ratios": [3, 1]}
     )
 
-    ax1.plot(lag_hours, df["correlation"], linewidth=2)
+    plot_with_error(ax1, df, "err_per_start", linewidth=2)
     style_correlation_axis(ax1)
     if np.isfinite(tau_sec):
         ax1.axvline(tau_sec / 3600, color="gray", linewidth=0.8, linestyle=":")
@@ -382,12 +428,10 @@ def plot_correlation(df: pd.DataFrame, tau_sec: float, name: str, save_path: Pat
 
 def plot_log_correlation(df: pd.DataFrame, name: str, save_path: Path):
     """Figure 4: Aggregate curve plotted on an x-log scale"""
-    lag_hours = df["lag_sec"] / 3600
-
     fig, ax = plt.subplots(1, 1)
     ax.set_yscale("log")
     ax.set_xscale("log")
-    ax.plot(lag_hours, df["correlation"], linewidth=2)
+    plot_with_error(ax, df, "err_per_start", linewidth=2)
     ax.set_title(f"{name} Time Autocorrelation vs. Lag (All Start Times - Log Scale)")
 
     fig.tight_layout()
@@ -397,11 +441,9 @@ def plot_log_correlation(df: pd.DataFrame, name: str, save_path: Path):
 
 def plot_semilog(df: pd.DataFrame, name: str, save_path: Path):
     """Figure 4: Aggregate curve plotted on an x-log scale"""
-    lag_hours = df["lag_sec"] / 3600
-
     fig, ax = plt.subplots(1, 1)
     ax.set_yscale("log")
-    ax.plot(lag_hours, df["correlation"], linewidth=2)
+    plot_with_error(ax, df, "err_per_start", linewidth=2)
     ax.set_title(
         f"{name} Time Autocorrelation vs. Lag (All Start Times - Semilog Scale)"
     )
@@ -421,9 +463,10 @@ def plot_windows(
     """Figure 2: one curve per start-time window, plus the aggregate for reference."""
     fig, ax = plt.subplots(figsize=(8, 5.5))
 
-    ax.plot(
-        aggregate_df["lag_sec"] / 3600,
-        aggregate_df["correlation"],
+    plot_with_error(
+        ax,
+        aggregate_df,
+        "err_summed",
         color="gray",
         linewidth=1.2,
         linestyle="--",
@@ -431,9 +474,10 @@ def plot_windows(
     )
 
     for i, (df, label) in enumerate(zip(window_dfs, labels)):
-        ax.plot(
-            df["lag_sec"] / 3600,
-            df["correlation"],
+        plot_with_error(
+            ax,
+            df,
+            "err_summed",
             color=WINDOW_COLORS[i % len(WINDOW_COLORS)],
             linewidth=2,
             label=label,
@@ -584,7 +628,9 @@ def main():
     plot_log_correlation(
         aggregate_df, name, OUTPUT_DIR / f"{stem}_time_correlation_log.png"
     )
-    plot_semilog(aggregate_df, name, OUTPUT_DIR / f"{stem}_time_correlation_log.png")
+    plot_semilog(
+        aggregate_df, name, OUTPUT_DIR / f"{stem}_time_correlation_semilog.png"
+    )
 
     plt.show()
 
