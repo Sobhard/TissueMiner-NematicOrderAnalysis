@@ -15,6 +15,7 @@ equally) and divided by the pooled variance C(0), so the curve starts at exactly
 The figure shows the pooled curve plus one curve per early / middle / late
 window of frames. The shaded band is +/- 1/sqrt(n), where n is the number of
 pairs in that distance bin, averaged over the frames used for the curve.
+The same curves are also saved on log-log and semilog-y axes (r = 0 left out).
 
 Caveat: the frame mean is subtracted, not a local mean. If one region of the
 wing always has a higher value than another, that shows up as long-range
@@ -293,6 +294,63 @@ def plot_spatial(
     fig.savefig(save_path, dpi=200)
 
 
+def plot_spatial_scaled(
+    pooled_df: pd.DataFrame,
+    window_dfs: list[pd.DataFrame],
+    labels: list[str],
+    diameter_px: float,
+    name: str,
+    save_path,
+    log_x: bool,
+):
+    """C(r)/C(0) on a log y-axis (and a log x-axis if log_x).
+
+    The r = 0 row is left out (it is 1 by definition and can't sit on a log
+    x-axis); non-positive correlations are simply not drawn on the log y-axis.
+    """
+    fig, ax = plt.subplots(figsize=(8, 5.5))
+    # Set the scales before plotting: plot_with_error clips its band using them.
+    ax.set_yscale("log")
+    if log_x:
+        ax.set_xscale("log")
+
+    curves = [(pooled_df, "All frames", dict(color="gray", linewidth=1.2, linestyle="--"))]
+    curves += [
+        (df, label, dict(color=WINDOW_COLORS[i % len(WINDOW_COLORS)], linewidth=2))
+        for i, (df, label) in enumerate(zip(window_dfs, labels))
+    ]
+    for df, label, style in curves:
+        df = df.iloc[1:]  # skip the r = 0 row
+        plot_with_error(ax, df["r_diam"], df["correlation"], df["err"], label=label, **style)
+
+    ax.axhline(1 / np.e, color="gray", linewidth=0.8, linestyle="--")
+    ax.annotate(
+        "1/e",
+        xy=(0, 1 / np.e),
+        xycoords=("axes fraction", "data"),
+        xytext=(3, 3),
+        textcoords="offset points",
+        ha="left",
+        color="gray",
+    )  # left edge, so the upper-right legend doesn't cover it
+    xi = correlation_length(pooled_df)
+    if np.isfinite(xi):
+        ax.axvline(xi, color="gray", linewidth=0.8, linestyle=":")
+
+    scale = "Log" if log_x else "Semilog"
+    ax.set_title(f"{name} Spatial Correlation vs. Distance ({scale} Scale)")
+    ax.set_ylabel("C(r) / C(0)", fontsize=LABEL_FONTSIZE)
+    ax.set_xlabel(
+        f"r (cell diameters; 1 cell diameter = {diameter_px:.1f} px)",
+        fontsize=LABEL_FONTSIZE,
+    )
+    ax.grid(True, which="both", alpha=0.4)
+    ax.legend(loc="upper right")
+
+    fig.tight_layout()
+    fig.savefig(save_path, dpi=200)
+
+
 def main():
     database_path, index = load_index()
 
@@ -341,6 +399,16 @@ def main():
         name,
         OUTPUT_DIR / f"{stem}_spatial_correlation.png",
     )
+    for log_x, suffix in [(True, "log"), (False, "semilog")]:
+        plot_spatial_scaled(
+            pooled_df,
+            window_dfs,
+            labels,
+            diameter_px,
+            name,
+            OUTPUT_DIR / f"{stem}_spatial_correlation_{suffix}.png",
+            log_x=log_x,
+        )
 
     plt.show()
 
