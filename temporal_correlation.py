@@ -1,7 +1,7 @@
-"""Time autocorrelation of a per-cell quantity (aspect ratio by default).
+"""Time autocorrelation of a per-cell quantity (nematic order by default).
 
 Run from the project root, after the index script has built indices/<name>.pkl:
-    python time_correlation.py
+    python temporal_correlation.py
 
 For every start frame t and lag tau we compute the covariance
 
@@ -26,32 +26,35 @@ import pandas as pd
 from matplotlib.lines import Line2D
 
 import utils.database as db
-from utils.database import Tables, SeriesKeys
-
-BOUNDARY_CELL_ID = 10000
-IQR_MULTIPLIER = 15
+from utils.database import SeriesKeys
+from correlation_helpers import (
+    OUTPUT_DIR,
+    WINDOW_COLORS,
+    clean_index,
+    first_crossing,
+    limit_frames,
+    load_index,
+    plot_with_error,
+    style_correlation_axis,
+    window_name,
+)
 
 # Longest lag as a fraction of the movie length.
 MAX_LAG_FRACTION = 0.5
 
 # Number of start-time windows (equal numbers of start frames each).
 N_WINDOWS = 3
-WINDOW_NAMES = ["Early", "Middle", "Late"]
 
 # A window's curve is only drawn at lags where at least this fraction of its
 # start frames still have a partner frame inside the movie. This stops the
 # late window's tail from really describing only its earliest start frames.
 MIN_START_FRACTION = 0.5
 
-VARIABLE = SeriesKeys.NEMATIC_ORDER
+VARIABLE = SeriesKeys.OMEGA
 # Only frames in [FIRST_FRAME, LAST_FRAME] are used (None = no limit).
 # Everything downstream (lag range, windows, heatmap) adapts to this range.
 FIRST_FRAME: int | None = None
 LAST_FRAME: int | None = 200
-
-OUTPUT_DIR = Path("figures")
-
-WINDOW_COLORS = ["#0072B2", "#E69F00", "#009E73"]
 
 
 # ------------------------------------------------------------------
@@ -75,50 +78,6 @@ def timestamp_to_frame(
         return None
 
     return int(timestamps["frame"].loc[nearest])
-
-
-def clean_frame_values(cells: pd.DataFrame, variable: SeriesKeys) -> pd.Series:
-    """One frame's values, indexed by cell_id, with unusable cells removed.
-
-    Removes the boundary cell, duplicate ids, NaN/inf, and extreme outliers.
-    """
-    values = cells.set_index(SeriesKeys.CELL_ID)[variable].astype(float)
-
-    values = values.drop(BOUNDARY_CELL_ID, errors="ignore")
-    values = values[~values.index.duplicated()]
-    values = values[np.isfinite(values)]
-
-    if len(values) == 0:
-        return values
-
-    q1, q3 = np.percentile(values, [25, 75])
-    iqr = q3 - q1
-    lower = q1 - IQR_MULTIPLIER * iqr
-    upper = q3 + IQR_MULTIPLIER * iqr
-
-    return values[(values >= lower) & (values <= upper)]
-
-
-def clean_index(index: dict, variable: SeriesKeys) -> dict[int, pd.Series]:
-    """frame -> cleaned Series (cell_id -> value), for every frame."""
-    return {
-        frame: clean_frame_values(frame_data[Tables.CELLS], variable)
-        for frame, frame_data in index.items()
-    }
-
-
-def limit_frames(
-    values: dict[int, pd.Series],
-    first_frame: int | None = None,
-    last_frame: int | None = None,
-) -> dict[int, pd.Series]:
-    """Keep only frames in [first_frame, last_frame]; None means no limit."""
-    return {
-        frame: series
-        for frame, series in values.items()
-        if (first_frame is None or frame >= first_frame)
-        and (last_frame is None or frame <= last_frame)
-    }
 
 
 def get_valid_ids(
@@ -299,10 +258,6 @@ def split_windows(matrix: PairMatrix, n_windows: int = N_WINDOWS) -> list[np.nda
     return np.array_split(np.arange(len(matrix.start_times)), n_windows)
 
 
-def window_name(i: int) -> str:
-    return WINDOW_NAMES[i] if i < len(WINDOW_NAMES) else f"Window {i + 1}"
-
-
 def window_label(matrix: PairMatrix, rows: np.ndarray, i: int) -> str:
     start_h = matrix.start_times[rows[0]] / 3600
     end_h = matrix.start_times[rows[-1]] / 3600
@@ -331,67 +286,12 @@ def correlation_time(df: pd.DataFrame) -> float:
 
     Returns nan if it never gets that low.
     """
-    threshold = 1 / np.e
-    lags = df["lag_sec"].to_numpy()
-    corr = df["correlation"].to_numpy()
-
-    below = np.where(corr < threshold)[0]
-    if len(below) == 0 or below[0] == 0:
-        return np.nan
-
-    i = below[0]
-    frac = (corr[i - 1] - threshold) / (corr[i - 1] - corr[i])
-    return float(lags[i - 1] + frac * (lags[i] - lags[i - 1]))
+    return first_crossing(df["lag_sec"], df["correlation"])
 
 
 # ------------------------------------------------------------------
 # Plots (main() calls plt.show() once at the end)
 # ------------------------------------------------------------------
-
-
-def style_correlation_axis(ax):
-    ax.axhline(0, color="gray", linewidth=0.8)
-    ax.axhline(1 / np.e, color="gray", linewidth=0.8, linestyle="--")
-    ax.annotate(
-        "1/e",
-        xy=(1, 1 / np.e),
-        xycoords=("axes fraction", "data"),
-        xytext=(-3, 3),
-        textcoords="offset points",
-        ha="right",
-        color="gray",
-    )
-    ax.set_ylabel("C(τ) / C(0)")
-    ax.grid(True)
-
-
-def plot_with_error(ax, df: pd.DataFrame, err_column: str, **line_kwargs):
-    """Plot the correlation curve with a shaded band of +/- df[err_column].
-
-    The band uses the line's color. On a log y-axis the lower edge is clipped
-    to stay positive, and the y-limits are kept to what the line alone needs.
-    """
-    lag_hours = df["lag_sec"] / 3600
-    corr = df["correlation"].to_numpy()
-    err = df[err_column].to_numpy()
-
-    (line,) = ax.plot(lag_hours, corr, **line_kwargs)
-
-    lower = corr - err
-    upper = corr + err
-    log_y = ax.get_yscale() == "log"
-    if log_y:
-        ylim = ax.get_ylim()
-        lower = np.where(lower > 0, lower, ylim[0])
-
-    ax.fill_between(
-        lag_hours, lower, upper, color=line.get_color(), alpha=0.25, linewidth=0
-    )
-
-    if log_y:
-        ax.set_ylim(ylim)
-
-    return line
 
 
 def plot_correlation(df: pd.DataFrame, tau_sec: float, name: str, save_path: Path):
@@ -402,7 +302,7 @@ def plot_correlation(df: pd.DataFrame, tau_sec: float, name: str, save_path: Pat
         2, 1, figsize=(8, 7), sharex=True, gridspec_kw={"height_ratios": [3, 1]}
     )
 
-    plot_with_error(ax1, df, "err_per_start", linewidth=2)
+    plot_with_error(ax1, lag_hours, df["correlation"], df["err_per_start"], linewidth=2)
     style_correlation_axis(ax1)
     if np.isfinite(tau_sec):
         ax1.axvline(tau_sec / 3600, color="gray", linewidth=0.8, linestyle=":")
@@ -431,7 +331,9 @@ def plot_log_correlation(df: pd.DataFrame, name: str, save_path: Path):
     fig, ax = plt.subplots(1, 1)
     ax.set_yscale("log")
     ax.set_xscale("log")
-    plot_with_error(ax, df, "err_per_start", linewidth=2)
+    plot_with_error(
+        ax, df["lag_sec"] / 3600, df["correlation"], df["err_per_start"], linewidth=2
+    )
     ax.set_title(f"{name} Time Autocorrelation vs. Lag (All Start Times - Log Scale)")
 
     fig.tight_layout()
@@ -443,7 +345,9 @@ def plot_semilog(df: pd.DataFrame, name: str, save_path: Path):
     """Figure 4: Aggregate curve plotted on an x-log scale"""
     fig, ax = plt.subplots(1, 1)
     ax.set_yscale("log")
-    plot_with_error(ax, df, "err_per_start", linewidth=2)
+    plot_with_error(
+        ax, df["lag_sec"] / 3600, df["correlation"], df["err_per_start"], linewidth=2
+    )
     ax.set_title(
         f"{name} Time Autocorrelation vs. Lag (All Start Times - Semilog Scale)"
     )
@@ -465,8 +369,9 @@ def plot_windows(
 
     plot_with_error(
         ax,
-        aggregate_df,
-        "err_summed",
+        aggregate_df["lag_sec"] / 3600,
+        aggregate_df["correlation"],
+        aggregate_df["err_summed"],
         color="gray",
         linewidth=1.2,
         linestyle="--",
@@ -476,8 +381,9 @@ def plot_windows(
     for i, (df, label) in enumerate(zip(window_dfs, labels)):
         plot_with_error(
             ax,
-            df,
-            "err_summed",
+            df["lag_sec"] / 3600,
+            df["correlation"],
+            df["err_summed"],
             color=WINDOW_COLORS[i % len(WINDOW_COLORS)],
             linewidth=2,
             label=label,
@@ -551,15 +457,7 @@ def plot_heatmap(
 
 
 def main():
-    database_path = db.get_database_path()
-    index_path = Path("indices") / f"{database_path.stem}.pkl"
-
-    if not index_path.exists():
-        raise FileNotFoundError(
-            f"{index_path} not found. Run the index script first to build it."
-        )
-
-    index: dict[int, dict[str, pd.DataFrame]] = pd.read_pickle(index_path)
+    database_path, index = load_index()
     timestamps: pd.DataFrame = db.get_timestamps(database_path)["timestamps"]
 
     values = limit_frames(clean_index(index, VARIABLE), FIRST_FRAME, LAST_FRAME)
